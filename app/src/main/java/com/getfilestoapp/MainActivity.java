@@ -18,6 +18,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -26,6 +27,13 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.text.SimpleDateFormat;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.Date;
+import java.util.Locale;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -56,7 +64,9 @@ public class MainActivity extends Activity {
     private EditText description;
     private Button buildBtn, saveBtn, pushBtn;
     private ProgressBar progress;
-    private LinearLayout resultCard;
+    private LinearLayout resultCard, savedList;
+    private TextView logView;
+    private ScrollView logScroll;
     private volatile boolean busy = false;
 
     @Override protected void onCreate(Bundle b) {
@@ -116,6 +126,18 @@ public class MainActivity extends Activity {
         status.setPadding(0, dp(8), 0, 0);
         c3.addView(status);
 
+        LinearLayout cLog = card(col, "Live activity (what the AI is doing)");
+        logScroll = new ScrollView(this);
+        logScroll.setBackground(round(Color.parseColor("#05070F"), 12));
+        logView = new TextView(this);
+        logView.setTypeface(Typeface.MONOSPACE);
+        logView.setTextSize(11);
+        logView.setTextColor(Color.parseColor("#38E0A1"));
+        logView.setPadding(dp(10), dp(8), dp(10), dp(8));
+        logView.setText("Waiting...\n");
+        logScroll.addView(logView);
+        cLog.addView(logScroll, new LinearLayout.LayoutParams(-1, dp(170)));
+
         resultCard = card(col, "Result");
         resultCard.setVisibility(View.GONE);
         resultInfo = text("", 13, TXT, false);
@@ -128,6 +150,12 @@ public class MainActivity extends Activity {
         actions.addView(saveBtn, new LinearLayout.LayoutParams(0, -2, 1));
         actions.addView(pushBtn, new LinearLayout.LayoutParams(0, -2, 1));
         resultCard.addView(actions);
+
+        LinearLayout cSaved = card(col, "Saved in this app");
+        savedList = new LinearLayout(this);
+        savedList.setOrientation(LinearLayout.VERTICAL);
+        cSaved.addView(savedList);
+        refreshSaved();
     }
 
     // ------------------------------------------------------------------ file picking
@@ -236,31 +264,83 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------------ build
 
+    private static boolean isScript(String n) {
+        String l = n.toLowerCase();
+        return l.endsWith(".sh") || l.endsWith(".bash") || l.endsWith(".py");
+    }
+
     private void build() {
         if (busy) return;
+        final String desc = description.getText().toString().trim();
+        if (picked.isEmpty() && desc.isEmpty()) { toast("Pick files or describe the app"); return; }
+        boolean hasScripts = false;
+        for (Picked p : picked) if (p.text != null && isScript(p.name)) hasScripts = true;
+        if (!hasScripts) { buildAi(desc); return; }
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Termux script found")
+                .setMessage("Make a Terminal Runner app that runs your script(s) in Termux? This needs no AI and is instant.")
+                .setNegativeButton("Use AI instead", (d, w) -> buildAi(desc))
+                .setPositiveButton("Terminal app", (d, w) -> buildRunner(desc))
+                .setNeutralButton("Cancel", null)
+                .show();
+    }
+
+    private void buildRunner(final String desc) {
+        busy = true;
+        buildBtn.setEnabled(false);
+        resultCard.setVisibility(View.GONE);
+        setStatus("Building the terminal app...", true);
+        final List<Picked> copy = new ArrayList<>(picked);
+        new Thread(() -> {
+            try {
+                Map<String, String> scripts = new LinkedHashMap<>();
+                for (Picked p : copy) if (p.text != null && isScript(p.name)) scripts.put(p.name, p.text);
+                logAsync("Termux script mode: " + scripts.size() + " script(s) -> terminal app (no AI)");
+                String name = desc.isEmpty() ? "Termux Runner" : desc.split("\n")[0].trim();
+                if (name.length() > 30) name = name.substring(0, 30).trim();
+                Map<String, String> tpl = loadTemplates();
+                ProjectParser.Result r = RunnerProject.build(name, scripts, tpl);
+                LinkedHashMap<String, String> built = ProjectTemplate.build(r, tpl);
+                logAsync("Generated " + built.size() + " files for " + r.appName);
+                final ProjectParser.Result fr = r;
+                runOnUiThread(() -> showResult(fr, built));
+            } catch (Exception e) {
+                logAsync("Failed: " + e.getMessage());
+                runOnUiThread(() -> setStatus("Failed: " + e.getMessage(), false));
+            } finally {
+                busy = false;
+                runOnUiThread(() -> buildBtn.setEnabled(true));
+            }
+        }).start();
+    }
+
+    private void buildAi(final String desc) {
         final String base = prefs.getString("base", ""), key = prefs.getString("key", ""), model = prefs.getString("model", "");
         if (base.isEmpty() || key.isEmpty() || model.isEmpty()) {
             toast("First fill in the AI API in Settings");
             showSettings();
             return;
         }
-        final String desc = description.getText().toString().trim();
-        if (picked.isEmpty() && desc.isEmpty()) { toast("Pick files or describe the app"); return; }
 
         final StringBuilder user = new StringBuilder("Build an Android app from these input files.\n");
         if (!desc.isEmpty()) user.append("User description: ").append(desc).append("\n");
         StringBuilder skipped = new StringBuilder();
         for (Picked p : picked) if (p.text == null) skipped.append(p.name).append(", ");
         if (skipped.length() > 0) user.append("Binary or oversized files not included (only their names): ").append(skipped).append("\n");
+        int used = 0, chars = 0;
         for (Picked p : picked) {
             if (p.text == null) continue;
+            used++;
+            chars += p.text.length();
             user.append("===INPUT: ").append(p.name).append("===\n").append(p.text).append("\n===ENDINPUT===\n");
         }
+        log("Sending " + used + " file(s), " + chars + " characters to the AI (" + model + ")");
 
         busy = true;
         buildBtn.setEnabled(false);
         resultCard.setVisibility(View.GONE);
         setStatus("Starting...", true);
+        final String[] lastPath = {""};
         new Thread(() -> {
             try {
                 String system = asset("system_prompt.txt");
@@ -268,23 +348,44 @@ public class MainActivity extends Activity {
                 String error = null;
                 ProjectParser.Result r = null;
                 LinkedHashMap<String, String> built = null;
+                AiClient.Progress prog = m -> runOnUiThread(() -> { setStatus(m, true); log(m); });
+                AiClient.Live live = text -> {
+                    int idx = text.lastIndexOf("===FILE:");
+                    String path = "";
+                    if (idx >= 0) {
+                        int e = text.indexOf("===", idx + 8);
+                        path = (e > idx ? text.substring(idx + 8, e) : text.substring(idx + 8).split("\n")[0]).trim();
+                    }
+                    int done = 0, at = 0;
+                    while ((at = text.indexOf("===END===", at)) >= 0) { done++; at += 9; }
+                    final String cur = path;
+                    final int d = done, len = text.length();
+                    runOnUiThread(() -> {
+                        setStatus("AI is writing: " + (cur.isEmpty() ? "(planning)" : cur) + "\n" + d + " file(s) finished, " + len + " characters", true);
+                        if (!cur.isEmpty() && !cur.equals(lastPath[0])) { lastPath[0] = cur; log("Writing " + cur); }
+                    });
+                };
                 for (int attempt = 1; attempt <= 2 && built == null; attempt++) {
                     String prompt = user.toString();
                     if (error != null) prompt += "\nPrevious attempt failed: " + error + ". Resend the COMPLETE project in the exact output format.";
-                    String raw = AiClient.generate(base, key, model, system, prompt, m -> runOnUiThread(() -> setStatus(m, true)));
+                    String raw = AiClient.generate(base, key, model, system, prompt, prog, live);
+                    logAsync("AI finished: " + raw.length() + " characters. Checking the project...");
                     r = ProjectParser.parse(raw);
                     try {
                         built = ProjectTemplate.build(r, templates);
                     } catch (IllegalStateException e) {
                         error = e.getMessage();
+                        logAsync("Problem: " + error + " - retrying");
                         runOnUiThread(() -> setStatus("The AI answer was incomplete, retrying...", true));
                     }
                 }
                 if (built == null) throw new IllegalStateException(error);
                 final LinkedHashMap<String, String> fb = built;
                 final ProjectParser.Result fr = r;
+                logAsync("Project ready: " + fb.size() + " files");
                 runOnUiThread(() -> showResult(fr, fb));
             } catch (Exception e) {
+                logAsync("Failed: " + e.getMessage());
                 runOnUiThread(() -> setStatus("Failed: " + e.getMessage(), false));
             } finally {
                 busy = false;
@@ -294,17 +395,78 @@ public class MainActivity extends Activity {
     }
 
     private void showResult(ProjectParser.Result r, LinkedHashMap<String, String> files) {
+        showFiles(r.appName, r.appId, files);
+        try {
+            File dir = new File(getFilesDir(), "projects");
+            dir.mkdirs();
+            try (FileOutputStream fo = new FileOutputStream(new File(dir, resultName + ".zip"))) { fo.write(ZipUtil.zip(files)); }
+            log("Saved inside this app: " + resultName + ".zip");
+            refreshSaved();
+        } catch (Exception e) {
+            log("Could not save inside the app: " + e.getMessage());
+        }
+        setStatus("Done. The project is saved in this app. Push it to GitHub to get the APK.", false);
+        final String token = prefs.getString("ghtoken", ""), repo = prefs.getString("ghrepo", "");
+        if (prefs.getBoolean("autopush", false) && !token.isEmpty() && repo.matches("[\\w.-]+/[\\w.-]+")) {
+            push(token, repo);
+        }
+    }
+
+    private void showFiles(String appName, String appId, LinkedHashMap<String, String> files) {
         resultFiles = files;
-        resultName = r.appName.replaceAll("[^A-Za-z0-9]+", "-").replaceAll("^-+|-+$", "");
+        resultName = appName.replaceAll("[^A-Za-z0-9]+", "-").replaceAll("^-+|-+$", "");
         if (resultName.isEmpty()) resultName = "app";
         StringBuilder sb = new StringBuilder();
-        sb.append(r.appName).append("  (").append(r.appId).append(")\n").append(files.size()).append(" files:\n");
+        sb.append(appName).append(appId.isEmpty() ? "" : "  (" + appId + ")").append("\n").append(files.size()).append(" files:\n");
         int n = 0;
         for (String p : files.keySet()) { if (n++ >= 25) { sb.append("..."); break; } sb.append("• ").append(p).append("\n"); }
         resultInfo.setText(sb.toString().trim());
         resultCard.setVisibility(View.VISIBLE);
-        setStatus("Done. Save the ZIP or push it to GitHub to get the APK.", false);
     }
+
+    private void refreshSaved() {
+        savedList.removeAllViews();
+        File[] zips = new File(getFilesDir(), "projects").listFiles((d, n) -> n.endsWith(".zip"));
+        if (zips == null || zips.length == 0) {
+            savedList.addView(text("Nothing saved yet. Finished projects stay here.", 13, MUTED, false));
+            return;
+        }
+        Arrays.sort(zips, Comparator.comparingLong(File::lastModified).reversed());
+        SimpleDateFormat fmt = new SimpleDateFormat("d MMM HH:mm", Locale.US);
+        for (final File f : zips) {
+            TextView t = text(f.getName().replace(".zip", "") + "\n" + fmt.format(new Date(f.lastModified())) + " · " + (f.length() / 1024) + " KB   (tap to open)", 13, TXT, false);
+            t.setBackground(round(Color.parseColor("#0E1428"), 12));
+            t.setPadding(dp(12), dp(10), dp(12), dp(10));
+            t.setOnClickListener(v -> loadSaved(f));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.topMargin = dp(6);
+            savedList.addView(t, lp);
+        }
+    }
+
+    private void loadSaved(File f) {
+        try (ZipInputStream z = new ZipInputStream(new java.io.FileInputStream(f))) {
+            LinkedHashMap<String, String> files = new LinkedHashMap<>();
+            ZipEntry e;
+            while ((e = z.getNextEntry()) != null) {
+                if (e.isDirectory()) continue;
+                files.put(e.getName(), new String(readLimited(z, MAX_FILE_BYTES), StandardCharsets.UTF_8));
+            }
+            showFiles(f.getName().replace(".zip", ""), "", files);
+            setStatus("Opened saved project. You can save the ZIP or push it to GitHub.", false);
+        } catch (Exception ex) {
+            toast("Could not open: " + ex.getMessage());
+        }
+    }
+
+    private void log(String m) {
+        String line = new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()) + "  " + m + "\n";
+        logView.append(line);
+        if (logView.getText().length() > 12000) logView.setText(logView.getText().subSequence(6000, logView.getText().length()));
+        logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    private void logAsync(String m) { runOnUiThread(() -> log(m)); }
 
     private void saveZip() {
         if (resultFiles == null) return;
@@ -338,7 +500,8 @@ public class MainActivity extends Activity {
         final LinkedHashMap<String, String> files = resultFiles;
         new Thread(() -> {
             try {
-                GithubPusher.push(token, repo, files, m -> runOnUiThread(() -> setStatus(m, true)));
+                GithubPusher.push(token, repo, files, m -> runOnUiThread(() -> { setStatus(m, true); log(m); }));
+                logAsync("Pushed to GitHub: " + repo);
                 runOnUiThread(() -> setStatus("Pushed! The APK appears in https://github.com/" + repo + "/releases in a few minutes.", false));
             } catch (Exception e) {
                 runOnUiThread(() -> setStatus("Push failed: " + e.getMessage(), false));
@@ -360,6 +523,11 @@ public class MainActivity extends Activity {
         final EditText model = field(box, "Model name", prefs.getString("model", ""), false);
         final EditText ght = field(box, "GitHub token (repo + workflow access)", prefs.getString("ghtoken", ""), true);
         final EditText ghr = field(box, "GitHub repo (owner/name)", prefs.getString("ghrepo", ""), false);
+        final CheckBox auto = new CheckBox(this);
+        auto.setText("Auto-push to GitHub after every build");
+        auto.setTextColor(TXT);
+        auto.setChecked(prefs.getBoolean("autopush", false));
+        box.addView(auto);
         ScrollView s = new ScrollView(this);
         s.addView(box);
         new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
@@ -371,7 +539,8 @@ public class MainActivity extends Activity {
                             .putString("key", key.getText().toString().trim())
                             .putString("model", model.getText().toString().trim())
                             .putString("ghtoken", ght.getText().toString().trim())
-                            .putString("ghrepo", ghr.getText().toString().trim()).apply();
+                            .putString("ghrepo", ghr.getText().toString().trim())
+                            .putBoolean("autopush", auto.isChecked()).apply();
                     toast("Saved");
                 }).show();
     }
@@ -397,7 +566,8 @@ public class MainActivity extends Activity {
 
     private Map<String, String> loadTemplates() throws Exception {
         Map<String, String> m = new HashMap<>();
-        String[] names = {"settings.gradle", "build.gradle", "gradle.properties", "app_build.gradle", "gitignore", "workflow.yml", "icon.xml"};
+        String[] names = {"settings.gradle", "build.gradle", "gradle.properties", "app_build.gradle", "gitignore", "workflow.yml", "icon.xml",
+                "runner/AndroidManifest.xml", "runner/MainActivity.java"};
         for (String n : names) m.put(n, asset(n + ".txt"));
         return m;
     }

@@ -1,0 +1,286 @@
+package %%APP_ID%%;
+
+import android.app.Activity;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Bundle;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+
+/** Terminal-style runner: runs the bundled Termux scripts inside Termux and shows the output here. */
+public class MainActivity extends Activity {
+    private static final String TERMUX = "com.termux";
+    private static final String PERM = "com.termux.permission.RUN_COMMAND";
+    private static final String ACTION_RESULT = "%%APP_ID%%.TERMUX_RESULT";
+    private static final String SETUP_CMD =
+            "mkdir -p ~/.termux && (grep -q '^allow-external-apps' ~/.termux/termux.properties 2>/dev/null || echo 'allow-external-apps=true' >> ~/.termux/termux.properties)";
+
+    private static final int BG = Color.parseColor("#0B1020"), CARD = Color.parseColor("#151B30"),
+            ACCENT = Color.parseColor("#6C8CFF"), TXT = Color.parseColor("#EAF0FF"),
+            MUTED = Color.parseColor("#8F9BB8"), GREEN = Color.parseColor("#38E0A1"), RED = Color.parseColor("#FF6B81");
+
+    private static final class Script { String name; String content; }
+
+    private final List<Script> scripts = new ArrayList<>();
+    private TextView banner, output;
+    private Button grantBtn;
+    private ScrollView outScroll;
+    private int requestCode = 100;
+
+    private final BroadcastReceiver resultReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            String name = i.getStringExtra("name");
+            android.os.Bundle res = i.getBundleExtra("result");
+            StringBuilder sb = new StringBuilder();
+            if (res == null) {
+                sb.append("(no result returned by Termux)\n");
+            } else {
+                String out = res.getString("stdout", "");
+                String err = res.getString("stderr", "");
+                String errmsg = res.getString("errmsg", "");
+                if (!out.isEmpty()) sb.append(out);
+                if (!out.isEmpty() && !out.endsWith("\n")) sb.append('\n');
+                if (!err.isEmpty()) sb.append(err).append(err.endsWith("\n") ? "" : "\n");
+                if (errmsg != null && !errmsg.isEmpty()) sb.append("[error] ").append(errmsg).append('\n');
+                sb.append("[exit code ").append(res.getInt("exitCode", -1)).append("]\n");
+            }
+            append("── finished: " + name + " ──\n" + sb + "\n");
+        }
+    };
+
+    @Override protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
+        loadScripts();
+        IntentFilter f = new IntentFilter(ACTION_RESULT);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(resultReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(resultReceiver, f);
+
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(BG);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(16), dp(24), dp(16), dp(32));
+        sv.addView(col, new ViewGroup.LayoutParams(-1, -2));
+        setContentView(sv);
+
+        CharSequence label = getApplicationInfo().loadLabel(getPackageManager());
+        col.addView(text(label.toString(), 24, TXT, true));
+        col.addView(text("Terminal runner for your Termux scripts", 13, MUTED, false));
+
+        LinearLayout status = card(col, "Termux connection");
+        banner = text("", 14, TXT, false);
+        status.addView(banner);
+        grantBtn = button("Grant permission", true);
+        grantBtn.setOnClickListener(v -> requestPermissions(new String[]{PERM}, 1));
+        status.addView(grantBtn);
+        Button setup = button("Copy one-time setup command", false);
+        setup.setOnClickListener(v -> {
+            copy(SETUP_CMD);
+            toast("Copied. Paste it in Termux, then close Termux fully and open it again.");
+        });
+        status.addView(setup);
+
+        LinearLayout list = card(col, "Scripts");
+        if (scripts.isEmpty()) list.addView(text("No scripts bundled.", 13, MUTED, false));
+        for (final Script s : scripts) {
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            row.setBackground(round(Color.parseColor("#0E1428"), 12));
+            row.setPadding(dp(12), dp(10), dp(12), dp(10));
+            TextView n = text(s.name, 15, TXT, true);
+            row.addView(n);
+            row.addView(text(s.content.split("\n", -1).length + " lines", 12, MUTED, false));
+            LinearLayout btns = new LinearLayout(this);
+            Button run = button("Run here", true);
+            run.setOnClickListener(v -> run(s, false));
+            Button live = button("Open in Termux", false);
+            live.setOnClickListener(v -> run(s, true));
+            btns.addView(run, new LinearLayout.LayoutParams(0, -2, 1));
+            btns.addView(live, new LinearLayout.LayoutParams(0, -2, 1));
+            row.addView(btns);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+            lp.topMargin = dp(8);
+            list.addView(row, lp);
+        }
+
+        LinearLayout term = card(col, "Terminal output");
+        outScroll = new ScrollView(this);
+        outScroll.setBackground(round(Color.parseColor("#05070F"), 12));
+        output = new TextView(this);
+        output.setTypeface(Typeface.MONOSPACE);
+        output.setTextSize(12);
+        output.setTextColor(GREEN);
+        output.setPadding(dp(12), dp(10), dp(12), dp(10));
+        output.setText("$ ready\n");
+        outScroll.addView(output);
+        term.addView(outScroll, new LinearLayout.LayoutParams(-1, dp(320)));
+        LinearLayout tb = new LinearLayout(this);
+        Button clear = button("Clear", false);
+        clear.setOnClickListener(v -> output.setText(""));
+        Button copyOut = button("Copy output", false);
+        copyOut.setOnClickListener(v -> { copy(output.getText().toString()); toast("Copied"); });
+        tb.addView(clear, new LinearLayout.LayoutParams(0, -2, 1));
+        tb.addView(copyOut, new LinearLayout.LayoutParams(0, -2, 1));
+        term.addView(tb);
+        col.addView(text("Dev by Anas", 12, MUTED, false));
+    }
+
+    @Override protected void onResume() { super.onResume(); updateBanner(); }
+
+    @Override protected void onDestroy() {
+        super.onDestroy();
+        try { unregisterReceiver(resultReceiver); } catch (Exception ignored) { }
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] p, int[] r) { updateBanner(); }
+
+    private boolean termuxInstalled() {
+        try { getPackageManager().getPackageInfo(TERMUX, 0); return true; } catch (Exception e) { return false; }
+    }
+
+    private boolean permissionGranted() {
+        return checkSelfPermission(PERM) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void updateBanner() {
+        if (!termuxInstalled()) {
+            banner.setText("Termux is not installed. Install Termux (or Get Termux) first.");
+            banner.setTextColor(RED);
+            grantBtn.setVisibility(View.GONE);
+        } else if (!permissionGranted()) {
+            banner.setText("Termux found. Allow this app to run commands in Termux.");
+            banner.setTextColor(ACCENT);
+            grantBtn.setVisibility(View.VISIBLE);
+        } else {
+            banner.setText("Termux connected. If a run is refused, use the setup command once.");
+            banner.setTextColor(GREEN);
+            grantBtn.setVisibility(View.GONE);
+        }
+    }
+
+    private void run(Script s, boolean foreground) {
+        if (!termuxInstalled()) { toast("Termux is not installed"); return; }
+        if (!permissionGranted()) { requestPermissions(new String[]{PERM}, 1); return; }
+        String interpreter = s.name.endsWith(".py") ? "python" : "bash";
+        Intent i = new Intent("com.termux.RUN_COMMAND");
+        i.setClassName(TERMUX, "com.termux.app.RunCommandService");
+        i.putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/" + interpreter);
+        i.putExtra("com.termux.RUN_COMMAND_ARGUMENTS", new String[]{"-c", s.content});
+        i.putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home");
+        i.putExtra("com.termux.RUN_COMMAND_BACKGROUND", !foreground);
+        if (foreground) {
+            i.putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "0");
+        } else {
+            Intent res = new Intent(ACTION_RESULT).setPackage(getPackageName());
+            res.putExtra("name", s.name);
+            PendingIntent pi = PendingIntent.getBroadcast(this, requestCode++, res,
+                    PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            i.putExtra("com.termux.RUN_COMMAND_PENDING_INTENT", pi);
+        }
+        append("$ " + interpreter + " " + s.name + (foreground ? "   (opened in Termux)\n" : "   (running, output appears when it ends)\n"));
+        try {
+            startService(i);
+        } catch (Exception e) {
+            append("[error] " + e.getMessage() + "\nIn Termux run the setup command, then close and reopen Termux.\n\n");
+        }
+    }
+
+    private void loadScripts() {
+        try {
+            String[] names = getAssets().list("scripts");
+            if (names == null) return;
+            for (String n : names) {
+                try (InputStream in = getAssets().open("scripts/" + n)) {
+                    ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    int r;
+                    while ((r = in.read(buf)) > 0) bos.write(buf, 0, r);
+                    Script s = new Script();
+                    s.name = n;
+                    s.content = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+                    scripts.add(s);
+                }
+            }
+        } catch (Exception ignored) { }
+    }
+
+    private void append(String s) {
+        output.append(s);
+        outScroll.post(() -> outScroll.fullScroll(View.FOCUS_DOWN));
+    }
+
+    private void copy(String s) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        cm.setPrimaryClip(ClipData.newPlainText("text", s));
+    }
+
+    private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+
+    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    private GradientDrawable round(int color, int radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dp(radiusDp));
+        return g;
+    }
+
+    private TextView text(String s, int sp, int color, boolean bold) {
+        TextView t = new TextView(this);
+        t.setText(s);
+        t.setTextSize(sp);
+        t.setTextColor(color);
+        if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
+        return t;
+    }
+
+    private LinearLayout card(LinearLayout parent, String title) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(round(CARD, 16));
+        c.setPadding(dp(16), dp(14), dp(16), dp(16));
+        TextView t = text(title, 15, TXT, true);
+        t.setPadding(0, 0, 0, dp(10));
+        c.addView(t);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(14);
+        parent.addView(c, lp);
+        return c;
+    }
+
+    private Button button(String label, boolean primary) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextColor(Color.WHITE);
+        b.setBackground(round(primary ? ACCENT : Color.parseColor("#232B47"), 12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
+        lp.setMargins(dp(4), dp(6), dp(4), dp(2));
+        b.setLayoutParams(lp);
+        return b;
+    }
+}
